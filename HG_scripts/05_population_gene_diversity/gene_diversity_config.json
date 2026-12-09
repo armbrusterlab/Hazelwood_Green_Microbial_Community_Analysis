@@ -1,0 +1,14 @@
+{
+ "contract":"HZ_GENE_RANK_TEN_V1", "launch_id":"run_20261027T142651Z",
+ "readiness_run":"broad_gene_diversity_readiness/run_20261026T135257Z",
+ "max_cpus":8,"computation_threads":1,"memory_limit_gib":32,
+ "primary_coverage":5,"sensitivity_coverage":10,"sensitivity_species":["SPC0072","SPC0349"],
+ "min_samples":5,"min_sites":3,"min_genes":200,"breadth_minCov":0.60,
+ "mask_fraction_numerator":4,"mask_fraction_denominator":5,
+ "upper_percentile":0.90,"lower_percentile":0.10,"tie_method":"average_exact_unrounded",
+ "recurrence_threshold":0.50,"recurrence_min_sites":2,
+ "benchmark_absolute_tolerance":1e-12,"benchmark_relative_tolerance":1e-10,
+ "native_pi_absolute_tolerance":2e-7,"coverage_absolute_tolerance":1e-7,
+ "relative_coverage_denominator":"sum accepted position depth over all reference bases in species / species reference length; includes zeros",
+ "functional_comparison":"descriptive equal Site and equal species weights; no significance tests or multiple testing procedures permitted by specification"
+}
