@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Parse per-sample CoverM tables into complete sample-by-cluster matrices, apply
-    breadth-based presence masks, and write normalized trimmed-mean abundance and
-    mapping QC tables.
+"""Build sample-by-cluster abundance matrices from CoverM output.
+
+Keep the raw measurements, filter detections by covered fraction, and normalize
+the filtered trimmed-mean coverage within each sample. Also write mapping QC.
 
 Usage:
     python3 02_prepare_abundance_matrices.py \
@@ -11,22 +12,23 @@ Usage:
         --out /path/to/out
 
 Requirements:
-    pandas, NumPy; sample TSV with sample_id, catalog TSV with species_cluster_id, per-
-    sample CoverM wide TSVs with all expected metrics/clusters; optional SAMtools
-    flagstat files via --flagstat-dir.
+    pandas and NumPy. The sample TSV needs sample_id, site, and depth_ft; the
+    catalog TSV needs species_cluster_id. Each sample needs a CoverM wide TSV
+    containing all catalog clusters and metrics. SAMtools flagstat files are optional.
 """
 
 import argparse
+import re
 import sys
-import os
 from pathlib import Path
+
 
 def build_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--samples",
         required=True,
-        help="Sample metadata TSV; use the columns documented in the header.",
+        help="Sample metadata TSV with sample_id, site, and depth_ft.",
     )
     parser.add_argument(
         "--catalog",
@@ -52,38 +54,32 @@ def build_parser():
     )
     return parser
 
+
 if __name__ == "__main__" and any(flag in sys.argv[1:] for flag in ("--help", "-h")):
     build_parser().parse_args()
 
-
-
-# Configuration: external resources and original input/output locations.
-# Other input/output paths are supplied through the existing command-line arguments.
-
-import argparse
-from pathlib import Path
+# Keep --help available without loading the analysis dependencies.
 import pandas as pd
 import numpy as np
-import re
 
 parser = build_parser()
 args = parser.parse_args()
-out = Path(args.out)
-out.mkdir(parents=True, exist_ok=True)
+output_dir = Path(args.out)
+output_dir.mkdir(parents=True, exist_ok=True)
 assert (
     np.isfinite(args.breadth) and 0 < args.breadth <= 1
 ), "Breadth threshold must be in (0,1]"
 samples = pd.read_csv(args.samples, sep="\t")
 clusters = pd.read_csv(args.catalog, sep="\t").species_cluster_id.tolist()
 assert len(clusters) == len(set(clusters))
-methods = {
+metric_headers = {
     "mean": ["Mean"],
     "trimmed_mean": ["Trimmed Mean"],
     "covered_fraction": ["Covered Fraction"],
     "relative_abundance": ["Relative Abundance (%)", "Relative Abundance"],
     "read_count": ["Read Count"],
 }
-data = {k: [] for k in methods}
+metric_rows = {k: [] for k in metric_headers}
 qc_rows = []
 for sample in samples.itertuples(index=False):
     coverm_path = Path(args.coverm_dir) / (sample.sample_id + ".tsv")
@@ -111,7 +107,7 @@ for sample in samples.itertuples(index=False):
         clusters
     ), f"{coverm_path}: unexpected={set(coverm_table.index)-set(clusters)} missing={set(clusters)-set(coverm_table.index)}"
     parsed = {}
-    for name, keywords in methods.items():
+    for name, keywords in metric_headers.items():
         matched = [
             c
             for c in coverm_table.columns
@@ -132,7 +128,7 @@ for sample in samples.itertuples(index=False):
             np.isfinite(metric_values).all() and (metric_values >= 0).all()
         ), f"{coverm_path}: invalid {name}"
         parsed[name] = metric_values
-        data[name].append([sample.sample_id] + metric_values.tolist())
+        metric_rows[name].append([sample.sample_id] + metric_values.tolist())
     breadth = parsed["covered_fraction"]
     assert breadth.le(
         1.000001
@@ -141,14 +137,16 @@ for sample in samples.itertuples(index=False):
     relative_abundance = parsed["relative_abundance"]
     unmapped_pct = np.nan
     if len(unmapped):
-        c = [
-            c
-            for c in coverm_table.columns
-            if c.strip().endswith((" Relative Abundance (%)", " Relative Abundance"))
-            or c.strip() in ("Relative Abundance (%)", "Relative Abundance")
+        abundance_columns = [
+            column
+            for column in coverm_table.columns
+            if column.strip().endswith(
+                (" Relative Abundance (%)", " Relative Abundance")
+            )
+            or column.strip() in ("Relative Abundance (%)", "Relative Abundance")
         ]
-        if c:
-            unmapped_pct = float(unmapped.iloc[0][c[0]])
+        if abundance_columns:
+            unmapped_pct = float(unmapped.iloc[0][abundance_columns[0]])
     assert not len(unmapped) or np.isfinite(
         unmapped_pct
     ), f"{coverm_path}: invalid unmapped relative abundance"
@@ -157,10 +155,12 @@ for sample in samples.itertuples(index=False):
     ), f"{coverm_path}: relative abundance sum exceeds 100%, check columns"
     raw_mapped_pct = np.nan
     if args.flagstat_dir:
-        stat = Path(args.flagstat_dir) / (sample.sample_id + ".flagstat.txt")
-        if stat.is_file():
+        flagstat_path = Path(args.flagstat_dir) / (sample.sample_id + ".flagstat.txt")
+        if flagstat_path.is_file():
             match = re.search(
-                r"^\d+ \+ \d+ primary mapped \(([0-9.]+)%", stat.read_text(), re.M
+                r"^\d+ \+ \d+ primary mapped \(([0-9.]+)%",
+                flagstat_path.read_text(),
+                re.M,
             )
             if match:
                 raw_mapped_pct = float(match.group(1))
@@ -181,45 +181,51 @@ for sample in samples.itertuples(index=False):
             "total_coverm_assigned_read_count": int(parsed["read_count"].sum()),
         }
     )
-for metric, values in data.items():
+for metric, values in metric_rows.items():
     frame = pd.DataFrame(values, columns=["sample_id"] + clusters)
-    frame.to_csv(out / f"sample_by_cluster_{metric}_raw.tsv", sep="\t", index=False)
-# Only presence-approved observations contribute to derived matrices; retain all raw tables.
+    frame.to_csv(
+        output_dir / f"sample_by_cluster_{metric}_raw.tsv", sep="\t", index=False
+    )
+# Apply the breadth cutoff to each metric, keeping the raw tables above.
 breadth_matrix = pd.read_csv(
-    out / "sample_by_cluster_covered_fraction_raw.tsv", sep="\t"
+    output_dir / "sample_by_cluster_covered_fraction_raw.tsv", sep="\t"
 ).set_index("sample_id")
 trimmed_mean_matrix = pd.read_csv(
-    out / "sample_by_cluster_trimmed_mean_raw.tsv", sep="\t"
+    output_dir / "sample_by_cluster_trimmed_mean_raw.tsv", sep="\t"
 ).set_index("sample_id")
-mask = breadth_matrix >= args.breadth
-mask.astype(int).reset_index().to_csv(
-    out / "sample_by_cluster_presence.tsv", sep="\t", index=False
+presence_mask = breadth_matrix >= args.breadth
+presence_mask.astype(int).reset_index().to_csv(
+    output_dir / "sample_by_cluster_presence.tsv", sep="\t", index=False
 )
 for metric in ["trimmed_mean", "mean", "relative_abundance", "read_count"]:
-    raw = pd.read_csv(out / f"sample_by_cluster_{metric}_raw.tsv", sep="\t").set_index(
-        "sample_id"
+    raw_matrix = pd.read_csv(
+        output_dir / f"sample_by_cluster_{metric}_raw.tsv", sep="\t"
+    ).set_index("sample_id")
+    assert raw_matrix.index.equals(presence_mask.index) and raw_matrix.columns.equals(
+        presence_mask.columns
     )
-    assert raw.index.equals(mask.index) and raw.columns.equals(mask.columns)
-    raw.where(mask, 0).reset_index().to_csv(
-        out / f"sample_by_cluster_{metric}_presence_filtered.tsv", sep="\t", index=False
+    raw_matrix.where(presence_mask, 0).reset_index().to_csv(
+        output_dir / f"sample_by_cluster_{metric}_presence_filtered.tsv",
+        sep="\t",
+        index=False,
     )
-# Relative coverage proportions are the defined compositional input for Bray and CLR.
-filtered = trimmed_mean_matrix.where(mask, 0)
-totals = filtered.sum(axis=1)
+# Use filtered trimmed-mean proportions for Bray-Curtis and CLR analyses.
+filtered_coverage = trimmed_mean_matrix.where(presence_mask, 0)
+totals = filtered_coverage.sum(axis=1)
 # Normalize detected coverage within each sample; all-zero samples remain zero.
-proportions = filtered.div(totals.replace(0, np.nan), axis=0).fillna(0)
+proportions = filtered_coverage.div(totals.replace(0, np.nan), axis=0).fillna(0)
 assert np.allclose(
     proportions.sum(axis=1), np.where(totals > 0, 1, 0)
 ), "Invalid proportion normalization"
 proportions.reset_index().to_csv(
-    out / "sample_by_cluster_trimmed_mean_filtered_proportions.tsv",
+    output_dir / "sample_by_cluster_trimmed_mean_filtered_proportions.tsv",
     sep="\t",
     index=False,
 )
-# Report assembly provenance separately; not equivalent to detection.
-qc = pd.DataFrame(qc_rows)
-assert len(qc) == len(samples)
-qc.to_csv(out / "mapping_and_detection_qc.tsv", sep="\t", index=False)
+# Save mapping and detection counts for each sample.
+mapping_qc = pd.DataFrame(qc_rows)
+assert len(mapping_qc) == len(samples)
+mapping_qc.to_csv(output_dir / "mapping_and_detection_qc.tsv", sep="\t", index=False)
 print(
     f"Matrices built: {len(samples)} samples x {len(clusters)} species clusters; presence requires covered fraction >= {args.breadth}; no depth cutoff"
 )

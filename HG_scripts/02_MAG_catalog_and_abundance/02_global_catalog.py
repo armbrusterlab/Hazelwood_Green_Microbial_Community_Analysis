@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Assign stable SPC identifiers from dRep secondary clusters and winners, copy
-    representative FASTAs, and write catalog and MAG-membership tables.
+"""Build the species catalog from dRep clusters and representative genomes.
+
+Assign stable SPC IDs, copy the representative FASTAs, and record which
+original MAGs belong to each cluster.
 
 Usage:
     python3 02_global_catalog.py \
@@ -9,14 +11,16 @@ Usage:
         --out /path/to/out
 
 Requirements:
-    pandas; dRep Cdb.csv/Wdb.csv and representative FASTAs, plus validated_mags.tsv from
-    02_global_prepare.py with MAG IDs, provenance, quality and original/staged FASTA paths.
+    pandas, dRep Cdb.csv/Wdb.csv, and representative FASTAs. The validated_mags.tsv
+    manifest from 02_global_prepare.py supplies MAG IDs, provenance, quality,
+    and the original and staged FASTA paths.
 """
 
 import argparse
+import shutil
 import sys
-import os
 from pathlib import Path
+
 
 def build_parser():
     parser = argparse.ArgumentParser()
@@ -26,39 +30,35 @@ def build_parser():
         help="dRep output directory with cluster assignments and winners.",
     )
     parser.add_argument(
-        "--validated", required=True, help="Validated MAG manifest from 02_global_prepare.py."
+        "--validated",
+        required=True,
+        help="Validated MAG manifest from 02_global_prepare.py.",
     )
     parser.add_argument("--out", required=True, help="Directory for generated results.")
     return parser
 
+
 if __name__ == "__main__" and any(flag in sys.argv[1:] for flag in ("--help", "-h")):
     build_parser().parse_args()
 
-
-
-# Configuration: external resources and original input/output locations.
-# Other input/output paths are supplied through the existing command-line arguments.
-
-import argparse
-from pathlib import Path
+# Keep --help available without loading pandas.
 import pandas as pd
-import shutil
 
 parser = build_parser()
 args = parser.parse_args()
-out = Path(args.out)
-reps = out / "representative_fastas"
-reps.mkdir(parents=True, exist_ok=True)
-tables = Path(args.drep) / "data_tables"
-cluster_assignments = pd.read_csv(tables / "Cdb.csv")
-cluster_winners = pd.read_csv(tables / "Wdb.csv")
+output_dir = Path(args.out)
+representatives_dir = output_dir / "representative_fastas"
+representatives_dir.mkdir(parents=True, exist_ok=True)
+drep_tables = Path(args.drep) / "data_tables"
+cluster_assignments = pd.read_csv(drep_tables / "Cdb.csv")
+cluster_winners = pd.read_csv(drep_tables / "Wdb.csv")
 mag_manifest = pd.read_csv(args.validated, sep="\t")
 mag_manifest["genome"] = mag_manifest.mag_id + ".fasta"
 assert {"genome", "secondary_cluster"}.issubset(
     cluster_assignments.columns
 ), cluster_assignments.columns.tolist()
 assert {"genome"}.issubset(cluster_winners.columns), cluster_winners.columns.tolist()
-# dRep Wdb: each row represents the selected winner for one secondary cluster.
+# Wdb contains one selected representative per secondary cluster.
 assert cluster_assignments.genome.is_unique and cluster_winners.genome.is_unique
 cluster_assignments["genome"] = cluster_assignments.genome.map(
     lambda x: Path(str(x)).name
@@ -70,33 +70,37 @@ assert set(cluster_assignments.genome) == set(
 assert set(cluster_winners.genome).issubset(set(cluster_assignments.genome))
 assert not cluster_assignments.duplicated(["secondary_cluster", "genome"]).any()
 assert cluster_assignments.secondary_cluster.notna().all()
-bycluster = cluster_assignments.groupby("secondary_cluster", sort=False)
+clusters = cluster_assignments.groupby("secondary_cluster", sort=False)
 assert all(
-    len(set(cluster_winners.genome) & set(x.genome)) == 1 for _, x in bycluster
+    len(set(cluster_winners.genome) & set(x.genome)) == 1 for _, x in clusters
 ), "Each cluster requires exactly one winner"
-# Make IDs deterministic based on sorted representative original MAG ID.
+# Sort by representative MAG ID so the SPC numbering is reproducible.
 cluster_reps = []
-for secondary_cluster_id, part in bycluster:
-    winner = next(iter(set(cluster_winners.genome) & set(part.genome)))
+for secondary_cluster_id, members in clusters:
+    winner = next(iter(set(cluster_winners.genome) & set(members.genome)))
     cluster_reps.append((str(secondary_cluster_id), winner))
 cluster_reps.sort(key=lambda x: x[1])
-idmap = {
+cluster_ids = {
     secondary_cluster_id: f"SPC{i:04d}"
     for i, (secondary_cluster_id, _) in enumerate(cluster_reps, 1)
 }
-assign = cluster_assignments[["genome", "secondary_cluster"]].merge(
+membership = cluster_assignments[["genome", "secondary_cluster"]].merge(
     mag_manifest, on="genome", validate="one_to_one"
 )
-assign["species_cluster_id"] = assign.secondary_cluster.map(lambda x: idmap[str(x)])
-winner_map = {secondary_cluster_id: w for secondary_cluster_id, w in cluster_reps}
-assign["representative_mag_id"] = assign.secondary_cluster.map(
+membership["species_cluster_id"] = membership.secondary_cluster.map(
+    lambda x: cluster_ids[str(x)]
+)
+winner_map = {
+    secondary_cluster_id: winner for secondary_cluster_id, winner in cluster_reps
+}
+membership["representative_mag_id"] = membership.secondary_cluster.map(
     lambda x: winner_map[str(x)].removesuffix(".fasta")
 )
-assert len(assign) == len(mag_manifest)
-assign["is_representative"] = assign.mag_id == assign.representative_mag_id
-assert assign.groupby("species_cluster_id").is_representative.sum().eq(1).all()
-assign = assign.sort_values(["species_cluster_id", "mag_id"])
-assign[
+assert len(membership) == len(mag_manifest)
+membership["is_representative"] = membership.mag_id == membership.representative_mag_id
+assert membership.groupby("species_cluster_id").is_representative.sum().eq(1).all()
+membership = membership.sort_values(["species_cluster_id", "mag_id"])
+membership[
     [
         "mag_id",
         "source_site",
@@ -108,12 +112,13 @@ assign[
         "original_fasta",
         "secondary_cluster",
     ]
-].to_csv(out / "mag_to_species_cluster.tsv", sep="\t", index=False)
-for cluster, part in assign.groupby("species_cluster_id", sort=True):
-    win = part.loc[part.is_representative].iloc[0]
-    shutil.copy2(win.staged_fasta, reps / (cluster + ".fna"))
+].to_csv(output_dir / "mag_to_species_cluster.tsv", sep="\t", index=False)
+for cluster, members in membership.groupby("species_cluster_id", sort=True):
+    representative = members.loc[members.is_representative].iloc[0]
+    shutil.copy2(representative.staged_fasta, representatives_dir / (cluster + ".fna"))
+
 summary = (
-    assign.groupby("species_cluster_id", sort=True)
+    membership.groupby("species_cluster_id", sort=True)
     .agg(
         representative_mag_id=("representative_mag_id", "first"),
         n_original_mags=("mag_id", "size"),
@@ -121,11 +126,13 @@ summary = (
     )
     .reset_index()
 )
-summary.to_csv(out / "species_catalog.tsv", sep="\t", index=False)
-with open(out / "representative_paths.txt", "w") as f:
-    for file in sorted(reps.glob("*.fna")):
-        f.write(str(file.resolve()) + "\n")
-assert len(list(reps.glob("*.fna"))) == len(cluster_winners) == len(summary)
+summary.to_csv(output_dir / "species_catalog.tsv", sep="\t", index=False)
+with open(output_dir / "representative_paths.txt", "w") as handle:
+    for fasta in sorted(representatives_dir.glob("*.fna")):
+        handle.write(str(fasta.resolve()) + "\n")
+assert (
+    len(list(representatives_dir.glob("*.fna"))) == len(cluster_winners) == len(summary)
+)
 print(
     f"Catalog: {len(mag_manifest)} original MAGs -> {len(summary)} clusters; membership complete"
 )

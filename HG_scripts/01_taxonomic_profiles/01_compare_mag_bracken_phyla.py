@@ -1,9 +1,8 @@
 """Compare bacterial composition from recovered genomes and classified reads.
 
-Puts the recovered genomes (MAGs) and Bracken read estimates on a shared set
-of phylum names so their abundance profiles can be compared. Checks changes
-from the earlier taxonomy mapping and reports genomes whose phylum cannot
-be matched to the Kraken database.
+Match MAG phylum assignments to the Kraken taxonomy snapshot, then compare
+coverage-weighted MAG profiles with Bracken estimates. Report changes from
+the previous assignments and track coverage excluded from the comparison.
 
 Usage:
     python3 01_compare_mag_bracken_phyla.py \
@@ -22,66 +21,107 @@ Requirements:
     the companion plotting script plot_comparison.py.
 """
 
-import argparse as _cli_argparse
-import sys as _hg_sys
-import os as _hg_os
-from pathlib import Path as _hg_Path
-
-def build_parser():
-    parser = _cli_argparse.ArgumentParser(description='Compare bacterial composition from recovered genomes and classified reads.')
-    parser.add_argument("--project-dir", required=True, help='Root of the original input project layout; does not select output locations.', metavar="PATH")
-    parser.add_argument("--output-dir", required=True, help='Directory for this stage; resume stages also read existing files here.', metavar="PATH")
-    parser.add_argument("--previous-comparison-dir", required=True, help='Previous comparison dir with the original workflow files.', metavar="PATH")
-    parser.add_argument("--catalog-output-dir", required=True, help='Directory for generated catalog comparison tables.', metavar="PATH")
-    parser.add_argument("--official-taxonomy-dir", required=True, help='Official taxonomy dir with the original workflow files.', metavar="PATH")
-    parser.add_argument("--bracken-dir", required=True, help='Bracken dir with the original workflow files.', metavar="PATH")
-    parser.add_argument("--kraken-taxonomy", required=True, help='Kraken taxonomy path.', metavar="PATH")
-    parser.add_argument("--plot-script", default=str(_hg_Path(__file__).with_name("plot_comparison.py")), help="Path to the existing comparison plotting module.", metavar="PATH")
-    parser.add_argument("--catalog-run-dir", required=True, help="Global catalog run used by the plotting module.", metavar="PATH")
-    parser.add_argument("--figure-input-dir", required=True, help="Saved sample order and phylum color mapping tables.", metavar="PATH")
-    return parser
-
-_cli = build_parser().parse_args()
-
-
-
-
-# Configuration: external resources and original input/output locations.
-CONFIG_KRAKEN_TAXONOMY = _cli.kraken_taxonomy
-
-
-
-
-
-from pathlib import Path
-from collections import Counter, defaultdict
+import argparse
 import csv
-import json
 import hashlib
+import importlib.util
+import json
 import math
 import statistics
 import xml.etree.ElementTree as ET
-import importlib.util
+from collections import defaultdict
+from pathlib import Path
 
-ROOT = _hg_Path(_cli.project_dir)
-OUT = _hg_Path(_cli.output_dir)
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        description="Compare bacterial phylum profiles from MAGs and Bracken."
+    )
+    parser.add_argument(
+        "--project-dir",
+        required=True,
+        help="Root of the original input project.",
+        metavar="PATH",
+    )
+    parser.add_argument(
+        "--output-dir",
+        required=True,
+        help="Working directory with taxonomy evidence and runs; also receives results.",
+        metavar="PATH",
+    )
+    parser.add_argument(
+        "--previous-comparison-dir",
+        required=True,
+        help="Previous taxonomy crosswalk and sample_order.tsv.",
+        metavar="PATH",
+    )
+    parser.add_argument(
+        "--catalog-output-dir",
+        required=True,
+        help="Catalog results containing 03_catalog and 05_matrices.",
+        metavar="PATH",
+    )
+    parser.add_argument(
+        "--official-taxonomy-dir",
+        required=True,
+        help="Previous official comparison tables for coverage and Bray-Curtis distances.",
+        metavar="PATH",
+    )
+    parser.add_argument(
+        "--bracken-dir",
+        required=True,
+        help="Directory containing phylum_estimated_count_matrix.tsv.",
+        metavar="PATH",
+    )
+    parser.add_argument(
+        "--kraken-taxonomy",
+        required=True,
+        help="Taxonomy file from the original Kraken database snapshot.",
+        metavar="PATH",
+    )
+    parser.add_argument(
+        "--plot-script",
+        default=str(Path(__file__).with_name("plot_comparison.py")),
+        help="Path to the comparison plotting module.",
+        metavar="PATH",
+    )
+    parser.add_argument(
+        "--catalog-run-dir",
+        required=True,
+        help="Global catalog run used by the plotting module.",
+        metavar="PATH",
+    )
+    parser.add_argument(
+        "--figure-input-dir",
+        required=True,
+        help="Saved sample order and phylum color mapping tables.",
+        metavar="PATH",
+    )
+    return parser
+
+
+args = build_parser().parse_args()
+CONFIG_KRAKEN_TAXONOMY = args.kraken_taxonomy
+ROOT = Path(args.project_dir)
+OUT = Path(args.output_dir)
 OUT.mkdir(parents=True, exist_ok=True)
-OLD = _hg_Path(_cli.previous_comparison_dir)
-G = _hg_Path(_cli.catalog_output_dir)
-BASEOFFICIAL = _hg_Path(_cli.official_taxonomy_dir)
-N = _hg_Path(_cli.bracken_dir)
+PREVIOUS_COMPARISON = Path(args.previous_comparison_dir)
+CATALOG_DIR = Path(args.catalog_output_dir)
+PREVIOUS_OFFICIAL = Path(args.official_taxonomy_dir)
+BRACKEN_DIR = Path(args.bracken_dir)
 SOURCES = {}
 
 
 def sha(p):
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        for b in iter(lambda: f.read(1048576), b""):
-            h.update(b)
-    return h.hexdigest()
+    digest = hashlib.sha256()
+    with p.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1048576), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def source(p):
+    """Record the checksum and file metadata the first time an input is read."""
     p = Path(p)
     if p not in SOURCES:
         SOURCES[p] = (sha(p), p.stat().st_size, p.stat().st_mtime_ns)
@@ -89,24 +129,27 @@ def source(p):
 
 
 def read(p):
-    with source(p).open() as f:
-        return list(csv.DictReader(f, delimiter="\t"))
+    with source(p).open() as handle:
+        return list(csv.DictReader(handle, delimiter="\t"))
 
 
 def write(name, rows):
     rows = list(rows)
-    with (OUT / name).open("w") as f:
-        w = csv.DictWriter(
-            f, fieldnames=list(rows[0]), delimiter="\t", lineterminator="\n"
+    with (OUT / name).open("w") as handle:
+        writer = csv.DictWriter(
+            handle, fieldnames=list(rows[0]), delimiter="\t", lineterminator="\n"
         )
-        w.writeheader()
-        w.writerows(rows)
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def matrix(name, data, samples, keys):
     write(
         name,
-        [dict(sample_id=s, **{k: data[s].get(k, 0) for k in keys}) for s in samples],
+        [
+            dict(sample_id=sample_id, **{k: data[sample_id].get(k, 0) for k in keys})
+            for sample_id in samples
+        ],
     )
 
 
@@ -115,37 +158,39 @@ def phylum(lineage):
 
 
 def normalize(data, samples, keys):
+    """Convert counts or coverage to percentages within each sample."""
     result = {}
-    for s in samples:
-        den = sum(data[s].values())
-        assert den > 0, s
-        result[s] = {k: 100 * data[s].get(k, 0) / den for k in keys}
-        assert math.isclose(sum(result[s].values()), 100, abs_tol=1e-9)
+    for sample_id in samples:
+        total = sum(data[sample_id].values())
+        assert total > 0, sample_id
+        result[sample_id] = {k: 100 * data[sample_id].get(k, 0) / total for k in keys}
+        assert math.isclose(sum(result[sample_id].values()), 100, abs_tol=1e-9)
     return result
 
 
 def main():
-    old = {
-        r["species_cluster_id"]: r
-        for r in read(OLD / "representative_taxonomy_crosswalk.tsv")
+    previous_assignments = {
+        row["species_cluster_id"]: row
+        for row in read(PREVIOUS_COMPARISON / "representative_taxonomy_crosswalk.tsv")
     }
-    tax = {
-        r["species_cluster_id"]: r
-        for r in read(G / "03_catalog/species_cluster_gtdb_taxonomy.tsv")
+    catalog_taxonomy = {
+        row["species_cluster_id"]: row
+        for row in read(CATALOG_DIR / "03_catalog/species_cluster_gtdb_taxonomy.tsv")
     }
-    bacterial = {
-        cid for cid, r in tax.items() if r["classification"].startswith("d__Bacteria")
+    bacterial_clusters = {
+        cluster_id
+        for cluster_id, row in catalog_taxonomy.items()
+        if row["classification"].startswith("d__Bacteria")
     }
-    assert 357 <= len(bacterial) <= 359
+    assert 357 <= len(bacterial_clusters) <= 359
     snapshot = {}
-    nameids = defaultdict(list)
+    taxids_by_name = defaultdict(list)
     for line in source(Path(CONFIG_KRAKEN_TAXONOMY)).open():
-        x = [x.strip() for x in line.split("|")]
-        snapshot[x[0]] = dict(parent=x[1], rank=x[2], name=x[4])
-        if x[2] == "P":
-            nameids[x[4]].append(x[0])
-    # Stable taxid/synonym evidence for the ten earlier unmatched-name MAGs.
-    # Names below are explicitly supported by NCBI Taxonomy records, not inferred spelling matches.
+        fields = [field.strip() for field in line.split("|")]
+        snapshot[fields[0]] = dict(parent=fields[1], rank=fields[2], name=fields[4])
+        if fields[2] == "P":
+            taxids_by_name[fields[4]].append(fields[0])
+    # Review the seven NCBI phylum records for the ten previously unmatched MAGs.
     evidence_ids = {
         "Candidatus Sumerlaeota": "200295",
         "Candidatus Curtissbacteria": "1752717",
@@ -156,8 +201,8 @@ def main():
         "Candidatus Daviesbacteria": "1752718",
     }
     records = {
-        r.findtext("TaxId"): r
-        for r in ET.parse(source(OUT / "taxonomy_evidence/seven_phylum_records.xml"))
+        row.findtext("TaxId"): row
+        for row in ET.parse(source(OUT / "taxonomy_evidence/seven_phylum_records.xml"))
         .getroot()
         .findall("Taxon")
     }
@@ -173,13 +218,15 @@ def main():
             + rec.findall("OtherNames/CommonName")
             if x.text
         ]
-        # Include the quoted historical Candidatus names displayed in NCBI synonym authorities.
+        # Some historical Candidatus names appear in quotes within synonym authorities.
         for x in list(aliases):
             if x.startswith('"') and '"' in x[1:]:
                 aliases.append(x.split('"')[1])
         aliases = sorted(set(aliases + [rec.findtext("ScientificName")]))
         same_id = tid in snapshot and snapshot[tid]["rank"] == "P"
-        alias_hits = [(alias, t) for alias in aliases for t in nameids.get(alias, [])]
+        alias_hits = [
+            (alias, t) for alias in aliases for t in taxids_by_name.get(alias, [])
+        ]
         entry = dict(
             r226_phylum_name=name,
             NCBI_taxid=tid,
@@ -209,33 +256,31 @@ def main():
     official = {}
     for name in ["independent", "coassembly", "coassembly_GP1", "direct_two"]:
         official[name] = {
-            r["Genome ID"]: r
-            for r in read(OUT / "runs" / name / "ncbi_majority_vote.tsv")
+            row["Genome ID"]: row
+            for row in read(OUT / "runs" / name / "ncbi_majority_vote.tsv")
         }
     assignments = []
-    project = {}
+    phylum_by_cluster = {}
     conflicts = set()
-    for cid in sorted(bacterial):
-        r = tax[cid]
-        name = (
-            "direct_two"
-            if cid in {"SPC0037", "SPC0071"}
-            else (
-                "independent"
-                if "site_independent" in r["gtdb_summary_file"]
-                else (
-                    "coassembly_GP1"
-                    if "final_catalog_GP1" in r["gtdb_summary_file"]
-                    else "coassembly"
-                )
-            )
+    for cluster_id in sorted(bacterial_clusters):
+        row = catalog_taxonomy[cluster_id]
+        if cluster_id in {"SPC0037", "SPC0071"}:
+            name = "direct_two"
+        elif "site_independent" in row["gtdb_summary_file"]:
+            name = "independent"
+        elif "final_catalog_GP1" in row["gtdb_summary_file"]:
+            name = "coassembly_GP1"
+        else:
+            name = "coassembly"
+        assert row["user_genome"] in official[name], (
+            cluster_id,
+            "missing official conversion",
         )
-        assert r["user_genome"] in official[name], (cid, "missing official conversion")
-        x = official[name][r["user_genome"]]
-        assert x["GTDB classification"] == r["classification"]
-        label = phylum(x["Majority vote NCBI classification"])
-        prev = old[cid]
-        ids = nameids.get(label, [])
+        official_assignment = official[name][row["user_genome"]]
+        assert official_assignment["GTDB classification"] == row["classification"]
+        label = phylum(official_assignment["Majority vote NCBI classification"])
+        previous = previous_assignments[cluster_id]
+        ids = taxids_by_name.get(label, [])
         method = "exact_phylum_scientific_name"
         if (
             not ids
@@ -247,51 +292,48 @@ def main():
         if len(ids) > 1:
             raise AssertionError((label, ids, "ambiguous scientific name"))
         if ids:
-            project[cid] = ids[0]
-        previous_name = prev["ncbi_phylum_name"] or prev["candidate_phylum"]
-        relation = (
-            "agreement"
-            if label and label == previous_name
-            else (
-                "conflict"
-                if label
-                and previous_name
-                and prev["crosswalk_status"] == "supported_projection"
-                else (
-                    "different_from_previous_candidate"
-                    if label and previous_name
-                    else "newly_named" if label else "official_phylum_unresolved"
-                )
-            )
-        )
+            phylum_by_cluster[cluster_id] = ids[0]
+        previous_name = previous["ncbi_phylum_name"] or previous["candidate_phylum"]
+        if label and label == previous_name:
+            relation = "agreement"
+        elif (
+            label
+            and previous_name
+            and previous["crosswalk_status"] == "supported_projection"
+        ):
+            relation = "conflict"
+        elif label and previous_name:
+            relation = "different_from_previous_candidate"
+        elif label:
+            relation = "newly_named"
+        else:
+            relation = "official_phylum_unresolved"
         if relation == "conflict":
-            conflicts.add(cid)
-        scope = (
-            "new_direct_classification"
-            if cid in {"SPC0037", "SPC0071"}
-            else (
-                "previously_supported_285"
-                if prev["crosswalk_status"] == "supported_projection"
-                else (
-                    "previously_unresolved_62"
-                    if prev["crosswalk_status"] == "unresolved_lineage_correspondence"
-                    else "previously_snapshot_absent_10"
-                )
-            )
-        )
+            conflicts.add(cluster_id)
+
+        if cluster_id in {"SPC0037", "SPC0071"}:
+            scope = "new_direct_classification"
+        elif previous["crosswalk_status"] == "supported_projection":
+            scope = "previously_supported_285"
+        elif previous["crosswalk_status"] == "unresolved_lineage_correspondence":
+            scope = "previously_unresolved_62"
+        else:
+            scope = "previously_snapshot_absent_10"
         assignments.append(
             dict(
-                species_cluster_id=cid,
-                representative_mag_id=r["representative_mag_id"],
+                species_cluster_id=cluster_id,
+                representative_mag_id=row["representative_mag_id"],
                 source_GTDBTk_run=name,
-                user_genome=r["user_genome"],
-                GTDB_classification=r["classification"],
-                previous_status=prev["crosswalk_status"],
-                previous_phylum_name=prev["ncbi_phylum_name"],
-                previous_candidate_phylum=prev["candidate_phylum"],
-                previous_snapshot_phylum_taxid=prev["ncbi_phylum_taxid"],
+                user_genome=row["user_genome"],
+                GTDB_classification=row["classification"],
+                previous_status=previous["crosswalk_status"],
+                previous_phylum_name=previous["ncbi_phylum_name"],
+                previous_candidate_phylum=previous["candidate_phylum"],
+                previous_snapshot_phylum_taxid=previous["ncbi_phylum_taxid"],
                 priority_group=scope,
-                official_NCBI_classification=x["Majority vote NCBI classification"],
+                official_NCBI_classification=official_assignment[
+                    "Majority vote NCBI classification"
+                ],
                 official_NCBI_phylum=label,
                 comparison_with_previous=relation,
                 revised_snapshot_phylum_taxid=ids[0] if ids else "",
@@ -316,27 +358,33 @@ def main():
     write("revised_assignments_all_359.tsv", assignments)
     write(
         "priority_62_previous_unresolved.tsv",
-        [r for r in assignments if r["priority_group"] == "previously_unresolved_62"],
+        [
+            row
+            for row in assignments
+            if row["priority_group"] == "previously_unresolved_62"
+        ],
     )
     write(
         "previous_ten_snapshot_absent_review.tsv",
         [
             dict(
-                **r,
+                **row,
                 **{
                     "taxid_audit_" + k: v
                     for k, v in by_name[
-                        old[r["species_cluster_id"]]["candidate_phylum"]
+                        previous_assignments[row["species_cluster_id"]][
+                            "candidate_phylum"
+                        ]
                     ].items()
                 },
             )
-            for r in assignments
-            if r["priority_group"] == "previously_snapshot_absent_10"
+            for row in assignments
+            if row["priority_group"] == "previously_snapshot_absent_10"
         ],
     )
     write(
         "conflicting_phylum_assignments.tsv",
-        [r for r in assignments if r["species_cluster_id"] in conflicts],
+        [row for row in assignments if row["species_cluster_id"] in conflicts],
     )
     summary_groups = []
     for scope in [
@@ -349,117 +397,136 @@ def main():
         rows = (
             assignments
             if scope == "all_revised_bacterial"
-            else [r for r in assignments if r["priority_group"] == scope]
+            else [row for row in assignments if row["priority_group"] == scope]
         )
         summary_groups.append(
             dict(
                 group=scope,
                 MAGs=len(rows),
                 official_named_phylum=sum(
-                    bool(r["official_NCBI_phylum"]) for r in rows
+                    bool(row["official_NCBI_phylum"]) for row in rows
                 ),
                 official_phylum_unresolved=sum(
-                    not r["official_NCBI_phylum"] for r in rows
+                    not row["official_NCBI_phylum"] for row in rows
                 ),
                 revised_snapshot_compatible=sum(
-                    bool(r["revised_snapshot_phylum_taxid"]) for r in rows
+                    bool(row["revised_snapshot_phylum_taxid"]) for row in rows
                 ),
                 official_named_but_snapshot_absent=sum(
-                    bool(r["official_NCBI_phylum"])
-                    and not r["revised_snapshot_phylum_taxid"]
-                    for r in rows
+                    bool(row["official_NCBI_phylum"])
+                    and not row["revised_snapshot_phylum_taxid"]
+                    for row in rows
                 ),
                 agreements_with_previous_named_or_candidate=sum(
-                    r["comparison_with_previous"] == "agreement" for r in rows
+                    row["comparison_with_previous"] == "agreement" for row in rows
                 ),
                 conflicts_with_previous_supported=sum(
-                    r["comparison_with_previous"] == "conflict" for r in rows
+                    row["comparison_with_previous"] == "conflict" for row in rows
                 ),
             )
         )
     write("assignment_comparison_summary.tsv", summary_groups)
-    meta = read(OLD / "sample_order.tsv")
-    samples = [r["sample_id"] for r in meta]
+    sample_metadata = read(PREVIOUS_COMPARISON / "sample_order.tsv")
+    samples = [row["sample_id"] for row in sample_metadata]
     assert len(samples) == 37
-    weightrows = read(
-        G / "05_matrices/sample_by_cluster_trimmed_mean_presence_filtered.tsv"
+    coverage_rows = read(
+        CATALOG_DIR / "05_matrices/sample_by_cluster_trimmed_mean_presence_filtered.tsv"
     )
     weights = {
-        r["sample_id"]: {cid: float(r[cid]) for cid in bacterial} for r in weightrows
+        row["sample_id"]: {
+            cluster_id: float(row[cluster_id]) for cluster_id in bacterial_clusters
+        }
+        for row in coverage_rows
     }
     assert set(weights) == set(samples)
     mask = {
-        r["sample_id"]: r
-        for r in read(G / "05_matrices/sample_by_cluster_presence.tsv")
+        row["sample_id"]: row
+        for row in read(CATALOG_DIR / "05_matrices/sample_by_cluster_presence.tsv")
     }
-    for s in samples:
-        for cid in bacterial:
-            assert weights[s][cid] == 0 or int(mask[s][cid]) == 1
-    brcounts = {
-        r["sample_id"]: {t: int(v) for t, v in r.items() if t != "sample_id"}
-        for r in read(N / "phylum_estimated_count_matrix.tsv")
+    for sample_id in samples:
+        for cluster_id in bacterial_clusters:
+            assert (
+                weights[sample_id][cluster_id] == 0
+                or int(mask[sample_id][cluster_id]) == 1
+            )
+    bracken_counts = {
+        row["sample_id"]: {t: int(v) for t, v in row.items() if t != "sample_id"}
+        for row in read(BRACKEN_DIR / "phylum_estimated_count_matrix.tsv")
     }
-    assert set(brcounts) == set(samples)
+    assert set(bracken_counts) == set(samples)
     keys = sorted(
-        set(project.values()) | set(next(iter(brcounts.values()))),
+        set(phylum_by_cluster.values()) | set(next(iter(bracken_counts.values()))),
         key=lambda t: snapshot[t]["name"],
     )
     labels = [snapshot[t]["name"] for t in keys]
     names = {t: snapshot[t]["name"] for t in keys}
     projected = {
-        s: {
-            t: sum(weights[s][c] for c in bacterial if project.get(c) == t)
-            for t in keys
-        }
-        for s in samples
-    }
-    mag = normalize(projected, samples, keys)
-    br = normalize(brcounts, samples, keys)
-    heldout = {
-        s: {
+        sample_id: {
             t: sum(
-                weights[s][c]
-                for c in bacterial
-                if c not in conflicts and project.get(c) == t
+                weights[sample_id][c]
+                for c in bacterial_clusters
+                if phylum_by_cluster.get(c) == t
             )
             for t in keys
         }
-        for s in samples
+        for sample_id in samples
     }
-    strict = normalize(heldout, samples, keys)
-    old_denoms = {
-        r["sample_id"]: r
-        for r in read(BASEOFFICIAL / "per_sample_unresolved_coverage.tsv")
+    mag_percent = normalize(projected, samples, keys)
+    bracken_percent = normalize(bracken_counts, samples, keys)
+    heldout = {
+        sample_id: {
+            t: sum(
+                weights[sample_id][c]
+                for c in bacterial_clusters
+                if c not in conflicts and phylum_by_cluster.get(c) == t
+            )
+            for t in keys
+        }
+        for sample_id in samples
     }
-    old_bc = {
-        r["sample_id"]: r
-        for r in read(BASEOFFICIAL / "per_sample_Bray_Curtis_revised_and_bounds.tsv")
+    conflicts_unresolved_percent = normalize(heldout, samples, keys)
+    previous_coverage = {
+        row["sample_id"]: row
+        for row in read(PREVIOUS_OFFICIAL / "per_sample_unresolved_coverage.tsv")
     }
-    bycid = {r["species_cluster_id"]: r for r in assignments}
+    previous_distances = {
+        row["sample_id"]: row
+        for row in read(
+            PREVIOUS_OFFICIAL / "per_sample_Bray_Curtis_revised_and_bounds.tsv"
+        )
+    }
+    assignments_by_cluster = {row["species_cluster_id"]: row for row in assignments}
     coverage = []
     contributors = []
-    bc = []
-    full = {}
-    named_all = {}
+    distances = []
+    full_bacterial_percent = {}
+    all_phylum_percent = {}
     full_ncbi_keys = sorted(
-        {r["official_NCBI_phylum"] for r in assignments if r["official_NCBI_phylum"]}
+        {
+            row["official_NCBI_phylum"]
+            for row in assignments
+            if row["official_NCBI_phylum"]
+        }
     ) + ["Unresolved_NCBI_phylum"]
-    for s in samples:
-        total = sum(weights[s].values())
-        known = sum(projected[s].values())
+    for sample_id in samples:
+        total = sum(weights[sample_id].values())
+        known = sum(projected[sample_id].values())
         unresolved = sum(
-            weights[s][c] for c in bacterial if not bycid[c]["official_NCBI_phylum"]
+            weights[sample_id][c]
+            for c in bacterial_clusters
+            if not assignments_by_cluster[c]["official_NCBI_phylum"]
         )
         absent = sum(
-            weights[s][c]
-            for c in bacterial
-            if bycid[c]["official_NCBI_phylum"] and c not in project
+            weights[sample_id][c]
+            for c in bacterial_clusters
+            if assignments_by_cluster[c]["official_NCBI_phylum"]
+            and c not in phylum_by_cluster
         )
         excluded = total - known
         assert math.isclose(unresolved + absent, excluded, abs_tol=1e-7)
         coverage.append(
             dict(
-                sample_id=s,
+                sample_id=sample_id,
                 all_detected_bacterial_trimmed_mean_coverage=total,
                 snapshot_compatible_coverage=known,
                 official_unresolved_phylum_coverage=unresolved,
@@ -469,106 +536,148 @@ def main():
                 official_named_but_snapshot_absent_pct=100 * absent / total,
                 total_excluded_pct=100 * excluded / total,
                 retained_for_comparison_pct=100 * known / total,
-                previous_excluded_pct=float(old_denoms[s]["total_excluded_pct"]),
+                previous_excluded_pct=float(
+                    previous_coverage[sample_id]["total_excluded_pct"]
+                ),
                 excluded_pct_change=100 * excluded / total
-                - float(old_denoms[s]["total_excluded_pct"]),
+                - float(previous_coverage[sample_id]["total_excluded_pct"]),
                 conflicting_assignment_coverage_pct=100
-                * sum(weights[s][c] for c in conflicts)
+                * sum(weights[sample_id][c] for c in conflicts)
                 / total,
             )
         )
-        allc = []
-        for cid in bacterial:
-            if weights[s][cid] <= 0 or cid in project:
+        sample_contributors = []
+        for cluster_id in bacterial_clusters:
+            if weights[sample_id][cluster_id] <= 0 or cluster_id in phylum_by_cluster:
                 continue
-            r = bycid[cid]
-            allc.append(
+            row = assignments_by_cluster[cluster_id]
+            sample_contributors.append(
                 dict(
-                    sample_id=s,
-                    species_cluster_id=cid,
-                    trimmed_mean_coverage=weights[s][cid],
-                    pct_of_all_bacterial_coverage=100 * weights[s][cid] / total,
+                    sample_id=sample_id,
+                    species_cluster_id=cluster_id,
+                    trimmed_mean_coverage=weights[sample_id][cluster_id],
+                    pct_of_all_bacterial_coverage=100
+                    * weights[sample_id][cluster_id]
+                    / total,
                     pct_of_excluded_coverage=(
-                        100 * weights[s][cid] / excluded if excluded else 0
+                        100 * weights[sample_id][cluster_id] / excluded
+                        if excluded
+                        else 0
                     ),
-                    GTDB_phylum=old[cid]["gtdb_phylum"],
-                    official_NCBI_phylum=r["official_NCBI_phylum"],
-                    exclusion_reason=r["revised_status"],
-                    previous_status=r["previous_status"],
+                    GTDB_phylum=previous_assignments[cluster_id]["gtdb_phylum"],
+                    official_NCBI_phylum=row["official_NCBI_phylum"],
+                    exclusion_reason=row["revised_status"],
+                    previous_status=row["previous_status"],
                 )
             )
-        allc.sort(key=lambda r: -r["trimmed_mean_coverage"])
-        for i, r in enumerate(allc, 1):
-            contributors.append(dict(rank_within_sample=i, **r))
-        distance = sum(abs(mag[s][t] - br[s][t]) for t in keys) / 200
-        knownp = {t: projected[s][t] / total for t in keys}
-        lower = sum(max(knownp[t] - br[s][t] / 100, 0) for t in keys)
-        upper = 1 - sum(min(knownp[t], br[s][t] / 100) for t in keys)
+        sample_contributors.sort(key=lambda row: -row["trimmed_mean_coverage"])
+        for i, row in enumerate(sample_contributors, 1):
+            contributors.append(dict(rank_within_sample=i, **row))
+        distance = (
+            sum(
+                abs(mag_percent[sample_id][t] - bracken_percent[sample_id][t])
+                for t in keys
+            )
+            / 200
+        )
+        known_proportions = {t: projected[sample_id][t] / total for t in keys}
+        lower = sum(
+            max(known_proportions[t] - bracken_percent[sample_id][t] / 100, 0)
+            for t in keys
+        )
+        upper = 1 - sum(
+            min(known_proportions[t], bracken_percent[sample_id][t] / 100) for t in keys
+        )
         assert -1e-12 <= lower <= upper + 1e-12 <= 1 + 1e-12
-        bc.append(
+        distances.append(
             dict(
-                sample_id=s,
+                sample_id=sample_id,
                 revised_conditional_Bray_Curtis=distance,
                 previous_conditional_Bray_Curtis=float(
-                    old_bc[s]["revised_conditional_Bray_Curtis"]
+                    previous_distances[sample_id]["revised_conditional_Bray_Curtis"]
                 ),
-                change=distance - float(old_bc[s]["revised_conditional_Bray_Curtis"]),
+                change=distance
+                - float(
+                    previous_distances[sample_id]["revised_conditional_Bray_Curtis"]
+                ),
                 full_bacterial_Bray_Curtis_lower_bound=lower,
                 full_bacterial_Bray_Curtis_upper_bound=upper,
                 conflicts_held_unresolved_conditional_Bray_Curtis=sum(
-                    abs(strict[s][t] - br[s][t]) for t in keys
+                    abs(
+                        conflicts_unresolved_percent[sample_id][t]
+                        - bracken_percent[sample_id][t]
+                    )
+                    for t in keys
                 )
                 / 200,
             )
         )
-        full[s] = {names[t]: 100 * knownp[t] for t in keys}
-        full[s]["Unresolved_NCBI_phylum"] = 100 * unresolved / total
-        full[s]["Named_phylum_absent_from_Kraken_database"] = 100 * absent / total
-        named_all[s] = {
+        full_bacterial_percent[sample_id] = {
+            names[t]: 100 * known_proportions[t] for t in keys
+        }
+        full_bacterial_percent[sample_id]["Unresolved_NCBI_phylum"] = (
+            100 * unresolved / total
+        )
+        full_bacterial_percent[sample_id][
+            "Named_phylum_absent_from_Kraken_database"
+        ] = (100 * absent / total)
+        all_phylum_percent[sample_id] = {
             p: 100
             * sum(
-                weights[s][c]
-                for c in bacterial
-                if (bycid[c]["official_NCBI_phylum"] or "Unresolved_NCBI_phylum") == p
+                weights[sample_id][c]
+                for c in bacterial_clusters
+                if (
+                    assignments_by_cluster[c]["official_NCBI_phylum"]
+                    or "Unresolved_NCBI_phylum"
+                )
+                == p
             )
             / total
             for p in full_ncbi_keys
         }
-        assert math.isclose(sum(full[s].values()), 100, abs_tol=1e-9) and math.isclose(
-            sum(named_all[s].values()), 100, abs_tol=1e-9
+        assert math.isclose(
+            sum(full_bacterial_percent[sample_id].values()), 100, abs_tol=1e-9
+        ) and math.isclose(
+            sum(all_phylum_percent[sample_id].values()), 100, abs_tol=1e-9
         )
     write("per_sample_unresolved_coverage.tsv", coverage)
     write("excluded_MAG_coverage_contributors_all_samples.tsv", contributors)
     write(
         "GP6_30A_meta_S161_excluded_MAGs.tsv",
-        [r for r in contributors if r["sample_id"] == "GP6_30A_meta_S161"],
+        [row for row in contributors if row["sample_id"] == "GP6_30A_meta_S161"],
     )
-    write("per_sample_Bray_Curtis_revised_and_bounds.tsv", bc)
+    write("per_sample_Bray_Curtis_revised_and_bounds.tsv", distances)
     for stem, data in [
-        ("MAG_revised_aligned_percent", mag),
-        ("Bracken_aligned_percent", br),
-        ("MAG_conflicts_held_unresolved_percent", strict),
+        ("MAG_revised_aligned_percent", mag_percent),
+        ("Bracken_aligned_percent", bracken_percent),
+        ("MAG_conflicts_held_unresolved_percent", conflicts_unresolved_percent),
     ]:
         matrix(stem + "_taxid.tsv", data, samples, keys)
         matrix(
             stem + ".tsv",
-            {s: {names[t]: data[s][t] for t in keys} for s in samples},
+            {
+                sample_id: {names[t]: data[sample_id][t] for t in keys}
+                for sample_id in samples
+            },
             samples,
             labels,
         )
     matrix(
         "MAG_full_bacterial_percent_with_unresolved.tsv",
-        full,
+        full_bacterial_percent,
         samples,
         labels + ["Unresolved_NCBI_phylum", "Named_phylum_absent_from_Kraken_database"],
     )
     matrix(
-        "MAG_all_official_NCBI_phyla_percent.tsv", named_all, samples, full_ncbi_keys
+        "MAG_all_official_NCBI_phyla_percent.tsv",
+        all_phylum_percent,
+        samples,
+        full_ncbi_keys,
     )
     stats = []
     for t in keys:
-        a = [mag[s][t] for s in samples]
-        b = [br[s][t] for s in samples]
+        a = [mag_percent[sample_id][t] for sample_id in samples]
+        b = [bracken_percent[sample_id][t] for sample_id in samples]
         stats.append(
             dict(
                 phylum_taxid=t,
@@ -588,65 +697,84 @@ def main():
             )
         )
     stats.sort(
-        key=lambda r: -(r["MAG_mean_abundance_pct"] + r["Bracken_mean_abundance_pct"])
+        key=lambda row: -(
+            row["MAG_mean_abundance_pct"] + row["Bracken_mean_abundance_pct"]
+        )
     )
     write("phylum_comparison_revised.tsv", stats)
-    # Reuse the established paired-bar layout and frozen native phylum palette;
-    # direct every output into this separate revision folder.
+    # Use the saved paired-bar layout and phylum colors for this comparison.
     spec = importlib.util.spec_from_file_location(
-        "previous_plot", Path(_cli.plot_script)
+        "previous_plot", Path(args.plot_script)
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    _cli.plot_png = str(OUT / "paired_MAG_Bracken_bacterial_phyla_top20.png")
-    module.configure(_cli)
+    args.plot_png = str(OUT / "paired_MAG_Bracken_bacterial_phyla_top20.png")
+    module.configure(args)
     module.OUT = OUT
-    module.plot_comparison(mag, br, keys, names, stats, meta)
-    # Explicitly trace contributor amounts across all samples, including zeros.
-    global_contrib = []
-    for cid in sorted(bacterial - project.keys()):
-        global_contrib.append(
+    module.plot_comparison(
+        mag_percent, bracken_percent, keys, names, stats, sample_metadata
+    )
+    # Average excluded MAG coverage over all samples, including zero detections.
+    excluded_cluster_summary = []
+    for cluster_id in sorted(bacterial_clusters - phylum_by_cluster.keys()):
+        excluded_cluster_summary.append(
             dict(
-                species_cluster_id=cid,
-                official_NCBI_phylum=bycid[cid]["official_NCBI_phylum"],
-                reason=bycid[cid]["revised_status"],
+                species_cluster_id=cluster_id,
+                official_NCBI_phylum=assignments_by_cluster[cluster_id][
+                    "official_NCBI_phylum"
+                ],
+                reason=assignments_by_cluster[cluster_id]["revised_status"],
                 mean_pct_of_bacterial_MAG_coverage=statistics.mean(
-                    100 * weights[s][cid] / sum(weights[s].values()) for s in samples
+                    100
+                    * weights[sample_id][cluster_id]
+                    / sum(weights[sample_id].values())
+                    for sample_id in samples
                 ),
-                samples_detected=sum(weights[s][cid] > 0 for s in samples),
+                samples_detected=sum(
+                    weights[sample_id][cluster_id] > 0 for sample_id in samples
+                ),
             )
         )
-    global_contrib.sort(key=lambda r: -r["mean_pct_of_bacterial_MAG_coverage"])
-    write("excluded_MAGs_ranked_across_37_samples.tsv", global_contrib)
+    excluded_cluster_summary.sort(
+        key=lambda row: -row["mean_pct_of_bacterial_MAG_coverage"]
+    )
+    write("excluded_MAGs_ranked_across_37_samples.tsv", excluded_cluster_summary)
     summary = dict(
         samples=37,
-        bacterial_representatives=len(bacterial),
+        bacterial_representatives=len(bacterial_clusters),
         comparison_groups=summary_groups,
         conflicts=sorted(conflicts),
-        revised_snapshot_compatible_MAGs=len(project),
+        revised_snapshot_compatible_MAGs=len(phylum_by_cluster),
         official_named_phylum_MAGs=sum(
-            bool(r["official_NCBI_phylum"]) for r in assignments
+            bool(row["official_NCBI_phylum"]) for row in assignments
         ),
         Bray_Curtis_mean=statistics.mean(
-            r["revised_conditional_Bray_Curtis"] for r in bc
+            row["revised_conditional_Bray_Curtis"] for row in distances
         ),
         Bray_Curtis_median=statistics.median(
-            r["revised_conditional_Bray_Curtis"] for r in bc
+            row["revised_conditional_Bray_Curtis"] for row in distances
         ),
-        Bray_Curtis_min=min(r["revised_conditional_Bray_Curtis"] for r in bc),
-        Bray_Curtis_max=max(r["revised_conditional_Bray_Curtis"] for r in bc),
+        Bray_Curtis_min=min(
+            row["revised_conditional_Bray_Curtis"] for row in distances
+        ),
+        Bray_Curtis_max=max(
+            row["revised_conditional_Bray_Curtis"] for row in distances
+        ),
         mean_full_bacterial_Bray_Curtis_lower_bound=statistics.mean(
-            r["full_bacterial_Bray_Curtis_lower_bound"] for r in bc
+            row["full_bacterial_Bray_Curtis_lower_bound"] for row in distances
         ),
         mean_full_bacterial_Bray_Curtis_upper_bound=statistics.mean(
-            r["full_bacterial_Bray_Curtis_upper_bound"] for r in bc
+            row["full_bacterial_Bray_Curtis_upper_bound"] for row in distances
         ),
         mean_excluded_bacterial_coverage_pct=statistics.mean(
-            r["total_excluded_pct"] for r in coverage
+            row["total_excluded_pct"] for row in coverage
         ),
-        GP6_30A=next(r for r in coverage if r["sample_id"] == "GP6_30A_meta_S161"),
+        GP6_30A=next(
+            row for row in coverage if row["sample_id"] == "GP6_30A_meta_S161"
+        ),
         conflicts_held_unresolved_mean_Bray_Curtis=statistics.mean(
-            r["conflicts_held_unresolved_conditional_Bray_Curtis"] for r in bc
+            row["conflicts_held_unresolved_conditional_Bray_Curtis"]
+            for row in distances
         ),
     )
     (OUT / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
